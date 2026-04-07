@@ -1,0 +1,52 @@
+2026-03-12,E002,21:18,21:18,0,0.0
+PAYROLL: hung (E002) - 2026-03-12: 21:18 to 21:18 (0 hours worked, $0.00 earned)
+2026-03-12,E002,22:13,22:14,0,0.0
+PAYROLL: Manh_Hung (E002) - 2026-03-12: 22:13 to 22:14 (0 hours worked, $0.00 earned)
+2026-03-12,E002,23:11,23:11,0,0.0
+PAYROLL: mhung (E002) - 2026-03-12: 23:11 to 23:11 (0 hours worked, $0.00 earned)
+2026-03-13,E002,18:14,18:14,0,0.0
+PAYROLL: Phuoc Hung (E002) - 2026-03-13: 18:14 to 18:14 (0 hours worked, $0.00 earned)
+2026-03-13,E002,18:19,18:20,0,0.0
+PAYROLL: Phung (E002) - 2026-03-13: 18:19 to 18:20 (0 hours worked, $0.00 earned)
+2026-03-13,E002,18:20,18:20,0,0.0
+PAYROLL: Phung (E002) - 2026-03-13: 18:20 to 18:20 (0 hours worked, $0.00 earned)
+2026-03-13,E003,18:21,18:21,0,0.0
+PAYROLL: Hung ne (E003) - 2026-03-13: 18:21 to 18:21 (0 hours worked, $0.00 earned)
+2026-03-14,E003,07:07,07:07,0,0.0
+PAYROLL: Hung ne (E003) - 2026-03-14: 07:07 to 07:07 (0 hours worked, $0.00 earned)
+2026-03-14,E003,07:20,07:20,0,0.0
+PAYROLL: Hung ne (E003) - 2026-03-14: 07:20 to 07:20 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 13:20:07,MULTI_FACE,MULTI_FACE_FRAME,Detected 2 faces in one frame
+2026-03-14,E003,18:22,18:22,0,0.0
+PAYROLL: mhung (E003) - 2026-03-14: 18:22 to 18:22 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 18:23:05,mhung,DUPLICATE_CHECKIN,Already checked in
+ANOMALY: 2026-03-14 18:23:11,mhung,TOO_FAST_CHECKOUT,Checkout too soon (0.2 min < 1 min)
+ANOMALY: 2026-03-14 18:23:33,mhung,TOO_FAST_CHECKOUT,Checkout too soon (0.5 min < 1 min)
+ANOMALY: 2026-03-14 18:58:52,kkk,TOO_FAST_CHECKOUT,Checkout too soon (0.6 min < 1 min)
+ANOMALY: 2026-03-14 18:59:18,kkk,DUPLICATE_CHECKIN,Already checked in
+2026-03-14,E003,18:58,18:59,0,0.0
+PAYROLL: kkk (E003) - 2026-03-14: 18:58 to 18:59 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 19:00:18,hello,DUPLICATE_CHECKIN,Already checked in
+ANOMALY: 2026-03-14 19:02:22,hung chuw ai,DUPLICATE_CHECKIN,Already checked in
+ANOMALY: 2026-03-14 19:02:26,hung chuw ai,TOO_FAST_CHECKOUT,Checkout too soon (0.6 min < 1 min)
+2026-03-14,E003,19:01,19:02,0,0.0
+PAYROLL: hung chuw ai (E003) - 2026-03-14: 19:01 to 19:02 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 19:06:50,hung chuw ai,TOO_FAST_CHECKOUT,Checkout too soon (1.0 min < 1 min)
+2026-03-14,E004,19:05,19:08,0,0.0
+PAYROLL: hung chuw ai (E004) - 2026-03-14: 19:05 to 19:08 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 19:09:15,hung chuw ai,TOO_FAST_CHECKOUT,Checkout too soon (0.6 min < 1 min)
+2026-03-14,E004,19:08,19:12,0,0.0
+PAYROLL: hung chuw ai (E004) - 2026-03-14: 19:08 to 19:12 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 19:18:25,hung chuw ai,TOO_FAST_CHECKOUT,Checkout too soon (0.6 min < 1 min)
+2026-03-14,E004,19:17,19:19,0,0.0
+PAYROLL: hung chuw ai (E004) - 2026-03-14: 19:17 to 19:19 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-14 19:23:19,hung chuw ai,TOO_FAST_CHECKOUT,Checkout too soon (0.6 min < 1 min)
+2026-03-14,E004,19:22,19:23,0,0.0
+PAYROLL: hung chuw ai (E004) - 2026-03-14: 19:22 to 19:23 (0 hours worked, $0.00 earned)
+2026-03-14,E004,19:24,19:27,0,0.0
+PAYROLL: hung chuw ai (E004) - 2026-03-14: 19:24 to 19:27 (0 hours worked, $0.00 earned)
+ANOMALY: 2026-03-15 14:38:56,hung ne,TOO_FAST_CHECKOUT,Checkout too soon (0.5 min < 1 min)
+2026-03-15,E004,14:38,14:39,0,0.0
+PAYROLL: hung ne (E004) - 2026-03-15: 14:38 to 14:39 (0 hours worked, $0.00 earned)
+2026-03-15,E005,14:55,15:04,0,0.0
+PAYROLL: aaaa (E005) - 2026-03-15: 14:55 to 15:04 (0 hours worked, $0.00 earned)
