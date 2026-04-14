@@ -61,12 +61,73 @@ def msg_box(title, description):
     messagebox.showinfo(title, description)
 
 
+def normalize_face_image(img):
+    """
+    Prepare an image for dlib/face_recognition.
+
+    dlib expects a 3-channel uint8 numpy array stored contiguously in memory.
+    Cropped numpy views often keep the original frame stride, which can trigger
+    ``compute_face_descriptor(): incompatible function arguments``.
+    """
+    if img is None:
+        return None
+
+    arr = np.asarray(img)
+    if arr.size == 0:
+        return None
+
+    if arr.ndim == 2:
+        arr = np.repeat(arr[:, :, None], 3, axis=2)
+    elif arr.ndim == 3:
+        if arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        elif arr.shape[2] != 3:
+            raise ValueError(
+                f"Unsupported image shape for face recognition: {arr.shape}"
+            )
+    else:
+        raise ValueError(
+            f"Unsupported image shape for face recognition: {arr.shape}"
+        )
+
+    if arr.dtype != np.uint8:
+        if np.issubdtype(arr.dtype, np.floating):
+            min_val = float(np.min(arr))
+            max_val = float(np.max(arr))
+            if 0.0 <= min_val and max_val <= 1.0:
+                arr = arr * 255.0
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+
+    return np.ascontiguousarray(arr)
+
+
+def safe_face_encodings(img, known_face_locations=None, num_jitters=1):
+    """
+    Wrapper around face_recognition.face_encodings() that normalizes the input
+    image first, especially for numpy slices/crops coming from OpenCV frames.
+    """
+    try:
+        safe_img = normalize_face_image(img)
+    except ValueError as e:
+        print(f"Warning: {e}")
+        return []
+
+    if safe_img is None:
+        return []
+
+    with FACE_MODEL_LOCK:
+        return face_recognition.face_encodings(
+            safe_img,
+            known_face_locations=known_face_locations,
+            num_jitters=num_jitters,
+        )
+
+
 def recognize(img, db_path, tolerance=0.6):
     """
     Improved recognition function that uses multiple face angles for better accuracy
     """
-    with FACE_MODEL_LOCK:
-        embeddings_unknown = face_recognition.face_encodings(img)
+    embeddings_unknown = safe_face_encodings(img)
     if len(embeddings_unknown) == 0:
         return 'no_persons_found'
     else:

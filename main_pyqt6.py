@@ -7,6 +7,7 @@ import re
 import csv as csv_mod
 import pickle
 import numpy as np
+from typing import Optional, Tuple
 
 import cv2
 import face_recognition
@@ -24,6 +25,17 @@ from PyQt6.QtGui import QImage, QPixmap, QFont
 import util
 from payroll_system import PayrollCalculator, PayrollConfig
 
+try:
+    import torch
+    import torch.nn as nn
+    from torchvision import models, transforms
+except Exception as e:
+    torch = None
+    nn = None
+    models = None
+    transforms = None
+    print(f"Warning: PyTorch emotion module unavailable: {e}")
+
 
 # ── Background embedding worker ───────────────────────────────────────────────
 class EmbeddingWorker(QThread):
@@ -36,8 +48,8 @@ class EmbeddingWorker(QThread):
         self.frame = frame
 
     def run(self):
-        with util.FACE_MODEL_LOCK:
-            encodings = face_recognition.face_encodings(self.frame)
+        rgb_frame = prepare_face_image(self.frame)
+        encodings = util.safe_face_encodings(rgb_frame)
         embedding = encodings[0] if encodings else \
             np.random.rand(128).astype(np.float32)
         self.done.emit(self.index, embedding, self.frame)
@@ -55,8 +67,121 @@ class AutoRecognizeWorker(QThread):
         self.tolerance = tolerance
 
     def run(self):
-        name = util.recognize(self.frame, self.db_dir, self.tolerance)
+        rgb_frame = prepare_face_image(self.frame)
+        name = util.recognize(rgb_frame, self.db_dir, self.tolerance)
         self.recognized.emit(name)
+
+
+class EmotionWorker(QThread):
+    """Runs emotion recognition on a background thread."""
+    done = pyqtSignal(str, float)
+
+    def __init__(self, recognizer, frame: np.ndarray):
+        super().__init__()
+        self.recognizer = recognizer
+        self.frame = frame
+
+    def run(self):
+        label, confidence = self.recognizer.predict(self.frame)
+        self.done.emit(label, confidence)
+
+
+class LiveFaceAnalysisWorker(QThread):
+    """Detects the main face, recognizes the user, and predicts emotion."""
+    analyzed = pyqtSignal(object)
+
+    def __init__(self, frame: np.ndarray, db_dir: str,
+                 emotion_recognizer, tolerance: float = 0.5):
+        super().__init__()
+        self.frame = frame
+        self.db_dir = db_dir
+        self.emotion_recognizer = emotion_recognizer
+        self.tolerance = tolerance
+
+    @staticmethod
+    def _scale_box(box: tuple, inv_scale: float) -> tuple:
+        top, right, bottom, left = box
+        return (
+            int(top * inv_scale),
+            int(right * inv_scale),
+            int(bottom * inv_scale),
+            int(left * inv_scale),
+        )
+
+    @staticmethod
+    def _expand_box(box: tuple, shape: tuple, pad_ratio: float = 0.18) -> tuple:
+        top, right, bottom, left = box
+        height = max(1, bottom - top)
+        width = max(1, right - left)
+        pad_y = int(height * pad_ratio)
+        pad_x = int(width * pad_ratio)
+        max_h, max_w = shape[:2]
+        return (
+            max(0, top - pad_y),
+            min(max_w, right + pad_x),
+            min(max_h, bottom + pad_y),
+            max(0, left - pad_x),
+        )
+
+    def run(self):
+        result = {
+            "timestamp": time.time(),
+            "boxes": [],
+            "primary_box": None,
+            "name": "",
+            "emotion_label": "N/A",
+            "emotion_conf": 0.0,
+        }
+        if self.frame is None or self.frame.size == 0:
+            self.analyzed.emit(result)
+            return
+
+        frame = self.frame
+        height, width = frame.shape[:2]
+        scale = 1.0
+        max_side = 640
+        largest_side = max(height, width)
+        if largest_side > max_side:
+            scale = max_side / float(largest_side)
+            frame = cv2.resize(
+                frame,
+                (max(1, int(width * scale)), max(1, int(height * scale))),
+                interpolation=cv2.INTER_AREA,
+            )
+
+        rgb_small = cv2.cvtColor(np.ascontiguousarray(frame), cv2.COLOR_BGR2RGB)
+        with util.FACE_MODEL_LOCK:
+            locations = face_recognition.face_locations(rgb_small, model='hog')
+
+        if not locations:
+            self.analyzed.emit(result)
+            return
+
+        inv_scale = 1.0 / scale
+        boxes = [self._scale_box(loc, inv_scale) for loc in locations]
+        result["boxes"] = boxes
+        primary_box = max(
+            boxes,
+            key=lambda loc: max(0, loc[1] - loc[3]) * max(0, loc[2] - loc[0])
+        )
+        result["primary_box"] = primary_box
+
+        rgb_full = cv2.cvtColor(
+            np.ascontiguousarray(self.frame), cv2.COLOR_BGR2RGB)
+        crop_box = self._expand_box(primary_box, rgb_full.shape)
+        top, right, bottom, left = crop_box
+        face_crop = np.ascontiguousarray(rgb_full[top:bottom, left:right])
+        if face_crop.size == 0:
+            self.analyzed.emit(result)
+            return
+
+        result["name"] = util.recognize(face_crop, self.db_dir, self.tolerance)
+        if self.emotion_recognizer is not None:
+            label, confidence = self.emotion_recognizer.predict_face(face_crop)
+            result["emotion_label"] = label
+            result["emotion_conf"] = confidence
+
+        self.analyzed.emit(result)
 
 
 # ── Upload file worker (NEW) ──────────────────────────────────────────────────
@@ -155,9 +280,8 @@ class UploadWorker(QThread):
             if len(locations) != 1:
                 print(f"[FACE COUNT] {path}: {len(locations)} khuôn mặt (cần đúng 1)")
                 return []
-            with util.FACE_MODEL_LOCK:
-                encodings = face_recognition.face_encodings(
-                    rgb, known_face_locations=locations, num_jitters=1)
+            encodings = util.safe_face_encodings(
+                rgb, known_face_locations=locations, num_jitters=1)
             return list(encodings)
         except Exception as e:
             print(f"[EXTRACT IMAGE ERROR] {path}: {e}")
@@ -186,9 +310,8 @@ class UploadWorker(QThread):
                             with util.FACE_MODEL_LOCK:
                                 locs = face_recognition.face_locations(rgb, model='hog')
                             if len(locs) == 1:
-                                with util.FACE_MODEL_LOCK:
-                                    encs = face_recognition.face_encodings(
-                                        rgb, known_face_locations=locs, num_jitters=1)
+                                encs = util.safe_face_encodings(
+                                    rgb, known_face_locations=locs, num_jitters=1)
                                 if encs:
                                     embeddings.append(encs[0])
                                     if len(embeddings) >= max_embeddings:
@@ -253,6 +376,137 @@ def prepare_face_image(frame: np.ndarray, max_side: int = 640) -> object:  # ←
     return cv2.cvtColor(safe_frame, cv2.COLOR_BGR2RGB)
 
 # ── Log parser utility ────────────────────────────────────────────────────────
+class EmotionRecognizer:
+    """Optional MobileNetV2 emotion classifier loaded from local weights."""
+
+    DEFAULT_LABELS = [
+        "angry",
+        "disgust",
+        "fear",
+        "happy",
+        "neutral",
+        "sad",
+        "surprise",
+    ]
+
+    def __init__(self, base_dir: str):
+        self.base_dir = base_dir
+        self.model = None
+        self.device = None
+        self.labels = list(self.DEFAULT_LABELS)
+        self.error_message = ""
+        self.model_path = os.path.join(
+            self.base_dir, "models", "emotion_mobilenetv2.pth")
+        self.labels_path = os.path.join(
+            self.base_dir, "models", "emotion_labels.json")
+
+        if torch is None or models is None or transforms is None or nn is None:
+            self.error_message = "PyTorch/torchvision not installed"
+            return
+
+        if not os.path.exists(self.model_path):
+            self.error_message = (
+                "Missing model file: models/emotion_mobilenetv2.pth")
+            return
+
+        if os.path.exists(self.labels_path):
+            try:
+                with open(self.labels_path, 'r', encoding='utf-8') as f:
+                    labels = json.load(f)
+                if isinstance(labels, list) and labels:
+                    self.labels = [str(x) for x in labels]
+            except Exception as e:
+                print(f"Warning: could not load emotion labels: {e}")
+
+        self.transform = transforms.Compose([
+            transforms.ToPILImage(),
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[0.485, 0.456, 0.406],
+                std=[0.229, 0.224, 0.225],
+            ),
+        ])
+
+        try:
+            self.device = torch.device(
+                "cuda" if torch.cuda.is_available() else "cpu")
+            self.model = self._build_model(len(self.labels))
+            state = torch.load(self.model_path, map_location=self.device)
+            if isinstance(state, dict) and "state_dict" in state:
+                state = state["state_dict"]
+            if isinstance(state, dict):
+                state = {
+                    str(k).replace("module.", "", 1): v
+                    for k, v in state.items()
+                }
+            self.model.load_state_dict(state)
+            self.model.to(self.device)
+            self.model.eval()
+        except Exception as e:
+            self.model = None
+            self.error_message = f"Failed to load emotion model: {e}"
+            print(f"Warning: {self.error_message}")
+
+    @property
+    def is_available(self) -> bool:
+        return self.model is not None
+
+    def _build_model(self, num_classes: int):
+        model = models.mobilenet_v2(weights=None)
+        in_features = model.classifier[1].in_features
+        model.classifier[1] = nn.Linear(in_features, num_classes)
+        return model
+
+    def _extract_primary_face(self, frame: np.ndarray) -> Optional[np.ndarray]:
+        if frame is None or frame.size == 0:
+            return None
+
+        rgb = prepare_face_image(frame, max_side=480)
+        if rgb is None:
+            return None
+
+        with util.FACE_MODEL_LOCK:
+            locations = face_recognition.face_locations(rgb, model='hog')
+        if not locations:
+            return None
+
+        top, right, bottom, left = max(
+            locations,
+            key=lambda loc: max(0, loc[1] - loc[3]) * max(0, loc[2] - loc[0])
+        )
+        top = max(0, top)
+        left = max(0, left)
+        bottom = min(rgb.shape[0], bottom)
+        right = min(rgb.shape[1], right)
+        if bottom <= top or right <= left:
+            return None
+
+        return rgb[top:bottom, left:right]
+
+    def predict_face(self, face_crop: np.ndarray) -> Tuple[str, float]:
+        if not self.is_available:
+            return "unavailable", 0.0
+
+        if face_crop is None or face_crop.size == 0:
+            return "no_face", 0.0
+
+        try:
+            tensor = self.transform(face_crop).unsqueeze(0).to(self.device)
+            with torch.no_grad():
+                logits = self.model(tensor)
+                probs = torch.softmax(logits, dim=1)[0]
+                confidence, index = torch.max(probs, dim=0)
+            return self.labels[int(index.item())], float(confidence.item())
+        except Exception as e:
+            print(f"Emotion prediction error: {e}")
+            return "error", 0.0
+
+    def predict(self, frame: np.ndarray) -> Tuple[str, float]:
+        face_crop = self._extract_primary_face(frame)
+        return self.predict_face(face_crop)
+
+
 def parse_log_file(log_path: str) -> list:
     """Parse log.txt and return a list of attendance record dicts.
 
@@ -277,7 +531,8 @@ def parse_log_file(log_path: str) -> list:
         stripped = lines[i].rstrip().strip()
         if (stripped.startswith('PAYROLL:') or
                 stripped.startswith('SUMMARY:') or
-            stripped.startswith('ANOMALY:') or
+                stripped.startswith('ANOMALY:') or
+                stripped.startswith('EMOTION:') or
                 not stripped):
             i += 1
             continue
@@ -1492,6 +1747,9 @@ class App(QMainWindow):
     AUTO_CHECKOUT_DWELL_SECONDS  = 2.0    # hold face this long to auto check-out
     AUTO_PERSON_COOLDOWN_SECONDS = 30.0   # ignore same person for this duration
     AUTO_RECOG_INTERVAL_MS       = 1000   # recognition loop interval
+    LIVE_ANALYSIS_INTERVAL_MS    = 450    # live bbox/name/emotion refresh
+    LIVE_RESULT_TTL_SECONDS      = 1.0    # ignore stale overlay results
+    EMOTION_MIN_CONFIDENCE       = 0.45   # suppress weak emotion predictions
     MIN_WORK_SESSION_MINUTES     = 1      # abnormal if checkout too soon after checkin
     UNKNOWN_ALERT_COOLDOWN_SEC   = 8.0    # suppress frequent unknown alerts
 
@@ -1516,6 +1774,7 @@ class App(QMainWindow):
         )
         self.payroll_calculator = PayrollCalculator(
             self.log_path, self.payroll_config)
+        self.emotion_recognizer = EmotionRecognizer(os.path.dirname(__file__))
 
         # ── Auto check-in state ──────────────────────────────────────────────
         self.latest_frame:    object = None
@@ -1527,7 +1786,17 @@ class App(QMainWindow):
         self._last_unknown_alert_at: float = 0.0
         self._recog_worker           = None
         self._recog_busy             = False
+        self._live_face_worker       = None
+        self._live_analysis_enabled  = True
+        self._live_face_busy         = False
+        self._last_live_analysis_at  = 0.0
+        self._live_face_result       = None
+        self._emotion_worker         = None
+        self._emotion_busy           = False
+        self._pending_emotion_context = None
         self._checked_in:     set    = set()  # currently checked-in users
+        self._latest_emotion_label   = "N/A"
+        self._latest_emotion_conf    = 0.0
 
         # Notification overlay on camera
         self._notif_text:   str   = ""
@@ -1554,6 +1823,229 @@ class App(QMainWindow):
         self._auto_timer.start(self.AUTO_RECOG_INTERVAL_MS)
 
         self._load_recent_activity()
+
+    def _format_emotion(self, label: str, confidence: float) -> str:
+        if not label or label in ("unavailable", "no_face", "error", "N/A"):
+            return "N/A"
+        pretty = label.replace("_", " ").title()
+        if confidence > 0:
+            return f"{pretty} ({confidence * 100:.0f}%)"
+        return pretty
+
+    def _normalize_emotion_result(self, label: str,
+                                  confidence: float) -> Tuple[str, float]:
+        if not label or label in ("unavailable", "no_face", "error", "N/A"):
+            return "N/A", 0.0
+        if confidence < self.EMOTION_MIN_CONFIDENCE:
+            return "uncertain", confidence
+        return label, confidence
+
+    def _emotion_tag(self, label: str, confidence: float) -> str:
+        display_label, _ = self._normalize_emotion_result(label, confidence)
+        if display_label == "N/A":
+            return ""
+        return display_label.replace("_", " ").title()
+
+    def _set_latest_emotion(self, label: str, confidence: float):
+        self._latest_emotion_label = label
+        self._latest_emotion_conf = confidence
+        self.emotion_live_lbl.setText(
+            f"Last emotion: {self._format_emotion(label, confidence)}"
+        )
+
+    def _get_live_face_snapshot(self, expected_name: str = None):
+        result = self._live_face_result
+        if not isinstance(result, dict):
+            return None
+        if time.time() - result.get("timestamp", 0) > self.LIVE_RESULT_TTL_SECONDS:
+            return None
+        if expected_name and result.get("name") != expected_name:
+            return None
+        return result
+
+    def _resolve_current_name(self) -> str:
+        snapshot = self._get_live_face_snapshot()
+        if snapshot:
+            name = snapshot.get("name")
+            if name:
+                return name
+        rgb_frame = prepare_face_image(self.latest_frame)
+        return util.recognize(rgb_frame, self.db_dir, tolerance=0.5)
+
+    def _log_emotion_event(self, name: str, action: str,
+                           label: str, confidence: float):
+        if label in ("unavailable", "no_face", "error", "N/A"):
+            return
+        stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        with open(self.log_path, 'a', encoding='utf-8') as f:
+            f.write(
+                f"EMOTION: {stamp},{name},{action},{label},{confidence:.4f}\n"
+            )
+
+    def _start_emotion_capture(self, name: str, action: str):
+        snapshot = self._get_live_face_snapshot(expected_name=name)
+        if snapshot:
+            raw_label = snapshot.get("emotion_label", "N/A")
+            raw_conf = float(snapshot.get("emotion_conf", 0.0))
+            display_label, display_conf = self._normalize_emotion_result(
+                raw_label, raw_conf)
+            self._set_latest_emotion(display_label, display_conf)
+            self._log_emotion_event(name, action, raw_label, raw_conf)
+            self.statusBar().showMessage(
+                f"{action.upper()} {name} | Emotion: "
+                f"{self._format_emotion(display_label, display_conf)}",
+                5000
+            )
+            return
+
+        if self.latest_frame is None:
+            self._set_latest_emotion("N/A", 0.0)
+            return
+        if not self.emotion_recognizer.is_available:
+            self._set_latest_emotion("unavailable", 0.0)
+            return
+        if self._emotion_busy:
+            return
+
+        self._emotion_busy = True
+        self._pending_emotion_context = (name, action)
+        worker = EmotionWorker(self.emotion_recognizer, self.latest_frame.copy())
+        worker.done.connect(self._on_emotion_ready)
+        self._emotion_worker = worker
+        worker.start()
+
+    def _on_emotion_ready(self, label: str, confidence: float):
+        self._emotion_busy = False
+        context = self._pending_emotion_context
+        self._pending_emotion_context = None
+
+        display_label, display_conf = self._normalize_emotion_result(
+            label, confidence)
+
+        self._set_latest_emotion(display_label, display_conf)
+
+        if context and label not in ("unavailable", "no_face", "error"):
+            name, action = context
+            self._log_emotion_event(name, action, label, confidence)
+            self.statusBar().showMessage(
+                f"{action.upper()} {name} | Emotion: "
+                f"{self._format_emotion(display_label, display_conf)}",
+                5000
+            )
+
+    def _maybe_start_live_face_analysis(self):
+        if (self.latest_frame is None or self._live_face_busy
+                or not self._live_analysis_enabled):
+            return
+        now = time.time()
+        if (now - self._last_live_analysis_at) * 1000 < self.LIVE_ANALYSIS_INTERVAL_MS:
+            return
+
+        self._live_face_busy = True
+        self._last_live_analysis_at = now
+        worker = LiveFaceAnalysisWorker(
+            self.latest_frame.copy(),
+            self.db_dir,
+            self.emotion_recognizer,
+            tolerance=0.5,
+        )
+        worker.analyzed.connect(self._on_live_face_analyzed)
+        self._live_face_worker = worker
+        worker.start()
+
+    def _on_live_face_analyzed(self, result: object):
+        self._live_face_busy = False
+        if not isinstance(result, dict):
+            return
+
+        self._live_face_result = result
+        if result.get("boxes"):
+            display_label, display_conf = self._normalize_emotion_result(
+                result.get("emotion_label", "N/A"),
+                float(result.get("emotion_conf", 0.0)),
+            )
+            self._set_latest_emotion(display_label, display_conf)
+        else:
+            self._set_latest_emotion("N/A", 0.0)
+
+    def _draw_face_box(self, frame: np.ndarray, box: tuple,
+                       label: str, color: tuple, thickness: int = 2):
+        top, right, bottom, left = box
+        h, w = frame.shape[:2]
+        top = max(0, min(h - 1, top))
+        bottom = max(0, min(h - 1, bottom))
+        left = max(0, min(w - 1, left))
+        right = max(0, min(w - 1, right))
+        if right <= left or bottom <= top:
+            return
+
+        cv2.rectangle(frame, (left, top), (right, bottom), color, thickness)
+        if not label:
+            return
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.58
+        text_thickness = 2
+        (text_w, text_h), baseline = cv2.getTextSize(
+            label, font, font_scale, text_thickness)
+        text_x = left
+        label_top = top - text_h - baseline - 8
+        if label_top < 0:
+            label_top = top + 4
+        label_bottom = label_top + text_h + baseline + 8
+        label_right = min(w - 1, text_x + text_w + 12)
+
+        cv2.rectangle(
+            frame,
+            (text_x, label_top),
+            (label_right, label_bottom),
+            color,
+            -1,
+        )
+        text_y = label_bottom - baseline - 4
+        cv2.putText(
+            frame, label, (text_x + 6, text_y), font, font_scale,
+            (255, 255, 255), text_thickness, cv2.LINE_AA
+        )
+
+    def _draw_live_face_overlay(self, frame: np.ndarray):
+        result = self._get_live_face_snapshot()
+        if not result:
+            return
+
+        boxes = result.get("boxes") or []
+        primary_box = result.get("primary_box")
+        name = result.get("name", "")
+        emotion_label = result.get("emotion_label", "N/A")
+        emotion_conf = float(result.get("emotion_conf", 0.0))
+        has_multiple_faces = len(boxes) > 1
+
+        for box in boxes:
+            label = "Face"
+            color = (120, 120, 120)
+            thickness = 2
+
+            if box == primary_box:
+                display_name = "Unknown"
+                if name and name not in ("unknown_person", "no_persons_found"):
+                    display_name = name
+
+                label = display_name
+                emotion_tag = self._emotion_tag(emotion_label, emotion_conf)
+                if emotion_tag:
+                    label = f"{label} | {emotion_tag}"
+                if has_multiple_faces:
+                    label = f"{label} | Multi"
+
+                if has_multiple_faces:
+                    color = (0, 165, 255)
+                elif display_name == "Unknown":
+                    color = (0, 165, 255)
+                else:
+                    color = (0, 190, 0)
+                thickness = 3
+
+            self._draw_face_box(frame, box, label, color, thickness)
 
     # ── Persisted check-in status ─────────────────────────────────────────────
     def _checkin_status_path(self) -> str:
@@ -1657,6 +2149,21 @@ class App(QMainWindow):
         self.auto_cfg_lbl.setWordWrap(True)
         sidebar.addWidget(self.auto_cfg_lbl)
 
+        emotion_status = (
+            "Ready"
+            if self.emotion_recognizer.is_available
+            else self.emotion_recognizer.error_message
+        )
+        self.emotion_model_lbl = QLabel(f"Emotion model: {emotion_status}")
+        self.emotion_model_lbl.setStyleSheet("color:#94a3b8; font-size:10px;")
+        self.emotion_model_lbl.setWordWrap(True)
+        sidebar.addWidget(self.emotion_model_lbl)
+
+        self.emotion_live_lbl = QLabel("Last emotion: N/A")
+        self.emotion_live_lbl.setStyleSheet("color:#cbd5e1; font-size:11px;")
+        self.emotion_live_lbl.setWordWrap(True)
+        sidebar.addWidget(self.emotion_live_lbl)
+
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet("color:#334155;")
@@ -1736,6 +2243,8 @@ class App(QMainWindow):
         display = frame.copy()
         now     = time.time()
         h, w    = display.shape[:2]
+        self._maybe_start_live_face_analysis()
+        self._draw_live_face_overlay(display)
 
         # ── Auto-countdown overlay ────────────────────────────────────────────
         if (self._auto_mode
@@ -1852,6 +2361,22 @@ class App(QMainWindow):
             return
 
         # Abnormal case: multiple faces in frame can cause wrong attendance.
+        snapshot = self._get_live_face_snapshot()
+        if snapshot:
+            face_count = len(snapshot.get("boxes") or [])
+            if face_count > 1:
+                self._record_anomaly(
+                    "MULTI_FACE",
+                    "MULTI_FACE_FRAME",
+                    f"Detected {face_count} faces in one frame")
+                return
+            if face_count == 1:
+                name = snapshot.get("name") or "unknown_person"
+                self._on_auto_recognized(name)
+                return
+            self._on_auto_recognized('no_persons_found')
+            return
+
         try:
             small = cv2.resize(self.latest_frame, (0, 0), fx=0.5, fy=0.5)
             with util.FACE_MODEL_LOCK:
@@ -1960,6 +2485,7 @@ class App(QMainWindow):
                 return
             self.payroll_calculator.process_attendance(
                 name, 'out', datetime.datetime.now())
+            self._start_emotion_capture(name, 'out')
             self._checked_in.discard(name)
             self._save_checkin_status(name, 'out')
             self._show_notification(f"Checked OUT: {name}",
@@ -1968,6 +2494,7 @@ class App(QMainWindow):
         else:
             self.payroll_calculator.process_attendance(
                 name, 'in', datetime.datetime.now())
+            self._start_emotion_capture(name, 'in')
             self._checked_in.add(name)
             self._save_checkin_status(name, 'in')
             self._show_notification(f"Checked IN: {name}",
@@ -1989,7 +2516,7 @@ class App(QMainWindow):
         if self.latest_frame is None:
             return
         if self._anti_spoof() == 1:
-            name = util.recognize(self.latest_frame, self.db_dir, tolerance=0.5)
+            name = self._resolve_current_name()
             if name in ('unknown_person', 'no_persons_found'):
                 QMessageBox.warning(self, "Unknown User",
                                     "Unknown user. Please register or try again.")
@@ -2002,6 +2529,7 @@ class App(QMainWindow):
                 QMessageBox.information(self, "Welcome!", f"Welcome, {name}!")
                 self.payroll_calculator.process_attendance(
                     name, 'in', datetime.datetime.now())
+                self._start_emotion_capture(name, 'in')
                 self._checked_in.add(name)
                 self._save_checkin_status(name, 'in')
                 self._cooldown_map[name] = time.time() + self.AUTO_PERSON_COOLDOWN_SECONDS
@@ -2015,7 +2543,7 @@ class App(QMainWindow):
         if self.latest_frame is None:
             return
         if self._anti_spoof() == 1:
-            name = util.recognize(self.latest_frame, self.db_dir, tolerance=0.5)
+            name = self._resolve_current_name()
             if name in ('unknown_person', 'no_persons_found'):
                 QMessageBox.warning(self, "Unknown User",
                                     "Unknown user. Please register or try again.")
@@ -2040,6 +2568,7 @@ class App(QMainWindow):
                 QMessageBox.information(self, "Goodbye!", f"Goodbye, {name}!")
                 self.payroll_calculator.process_attendance(
                     name, 'out', datetime.datetime.now())
+                self._start_emotion_capture(name, 'out')
                 self._checked_in.discard(name)
                 self._save_checkin_status(name, 'out')
                 self._cooldown_map[name] = time.time() + self.AUTO_PERSON_COOLDOWN_SECONDS
@@ -2061,17 +2590,21 @@ class App(QMainWindow):
         # Pause auto-recognition during upload to avoid concurrent heavy
         # face processing (camera loop + upload worker) on the same models.
         was_auto_mode = self._auto_mode
+        was_live_analysis_enabled = self._live_analysis_enabled
         self._auto_mode = False
         self._auto_state = "idle"
         self._auto_name = None
+        self._live_analysis_enabled = False
         self._auto_timer.stop()
-        self.statusBar().showMessage("Upload mode: auto-recognition paused")
+        self.statusBar().showMessage(
+            "Upload mode: auto-recognition and live analysis paused")
 
         try:
             dlg = UploadDataDialog(self, self.db_dir)
             dlg.exec()
         finally:
             self._auto_mode = was_auto_mode
+            self._live_analysis_enabled = was_live_analysis_enabled
             self._auto_timer.start(self.AUTO_RECOG_INTERVAL_MS)
             if self._auto_mode:
                 self.statusBar().showMessage("Auto Mode: ON")
